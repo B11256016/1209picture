@@ -206,7 +206,7 @@ def generate_music_cloud(music_prompt: str, duration: int) -> bytes:
             "或改接你偏好的雲端音樂生成 API。"
         )
 
-    api_url = "https://router.huggingface.co/hf-inference/models/facebook/musicgen-small"
+    api_url = "https://api-inference.huggingface.co/models/facebook/musicgen-small"
     headers = {
         "Authorization": f"Bearer {HF_API_TOKEN}",
         "Content-Type": "application/json",
