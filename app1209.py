@@ -206,7 +206,13 @@ def generate_music_cloud(music_prompt: str, duration: int) -> bytes:
             "或改接你偏好的雲端音樂生成 API。"
         )
 
-    api_url = "https://router.huggingface.co/hf-inference/models/"
+    candidate_models = [
+        "facebook/musicgen-small",
+        "facebook/musicgen-medium",
+        "cvssp/audioldm2",
+        "cvssp/audioldm2-large",
+    ]
+
     headers = {
         "Authorization": f"Bearer {HF_API_TOKEN}",
         "Content-Type": "application/json",
@@ -220,28 +226,38 @@ def generate_music_cloud(music_prompt: str, duration: int) -> bytes:
     }
 
     last_err = None
-    for attempt in range(1, 4):
-        try:
-            resp = requests.post(api_url, headers=headers, json=payload, timeout=120)
-            if resp.status_code == 200 and resp.content:
-                return resp.content
+    for model_id in candidate_models:
+        api_url = f"https://router.huggingface.co/hf-inference/models/{model_id}"
+        for attempt in range(1, 3):
+            try:
+                resp = requests.post(api_url, headers=headers, json=payload, timeout=120)
+                if resp.status_code == 200 and resp.content:
+                    st.toast(f"已透過 {model_id} 完成音樂合成！", icon="🎹")
+                    return resp.content
 
-            # 若模型正在冷啟動（503）或限流（429），等待後重試
-            if resp.status_code in (429, 503):
-                wait_sec = 5 * attempt
-                st.warning(f"⏳ 雲端音樂服務準備中（狀態碼 {resp.status_code}），{wait_sec} 秒後重試...")
-                time.sleep(wait_sec)
-                last_err = RuntimeError(f"HTTP {resp.status_code}: {resp.text[:200]}")
-                continue
+                # 若該模型不支援 hf-inference（400/404），直接換下一個候選模型
+                if resp.status_code in (400, 404):
+                    last_err = RuntimeError(f"{model_id} (HTTP {resp.status_code}): {resp.text[:200]}")
+                    break
 
-            raise RuntimeError(f"雲端音樂 API 失敗（HTTP {resp.status_code}）：{resp.text[:300]}")
-        except requests.RequestException as e:
-            last_err = e
-            if attempt < 3:
-                time.sleep(3 * attempt)
-                continue
+                # 模型冷啟動（503）或限流（429），等待後重試
+                if resp.status_code in (429, 503):
+                    wait_sec = 4 * attempt
+                    st.warning(f"⏳ {model_id} 準備中（狀態碼 {resp.status_code}），{wait_sec} 秒後重試...")
+                    time.sleep(wait_sec)
+                    last_err = RuntimeError(f"{model_id} (HTTP {resp.status_code}): {resp.text[:200]}")
+                    continue
 
-    raise RuntimeError(f"雲端音樂生成多次嘗試後仍失敗：{last_err}")
+                last_err = RuntimeError(f"{model_id} 失敗（HTTP {resp.status_code}）：{resp.text[:250]}")
+                break
+            except requests.RequestException as e:
+                last_err = e
+                if attempt < 2:
+                    time.sleep(2 * attempt)
+                    continue
+                break
+
+    raise RuntimeError(f"所有候選雲端音樂模型皆無法使用，最後錯誤：{last_err}")
 
 
 # ==========================================
