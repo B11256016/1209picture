@@ -200,64 +200,56 @@ def analyze_image(uploaded_file):
 # ==========================================
 
 def generate_music_cloud(music_prompt: str, duration: int) -> bytes:
-    if not HF_API_TOKEN:
-        raise ValueError(
-            "尚未設定 HF_API_TOKEN。請在 Streamlit Secrets 設定 Hugging Face Token，"
-            "或改接你偏好的雲端音樂生成 API。"
-        )
-
-    candidate_models = [
-        "facebook/musicgen-small",
-        "facebook/musicgen-medium",
-        "cvssp/audioldm2",
-        "cvssp/audioldm2-large",
-    ]
+    token = get_secret_or_env("REPLICATE_API_TOKEN")
+    if not token:
+        raise ValueError("尚未設定 REPLICATE_API_TOKEN，請於 Streamlit Secrets 中設定。")
 
     headers = {
-        "Authorization": f"Bearer {HF_API_TOKEN}",
+        "Authorization": f"Bearer {token}",
         "Content-Type": "application/json",
+        "Prefer": "wait",
     }
+    # 以 Meta MusicGen 公開版本為例，送出純器樂提示詞與秒數
+    url = "https://api.replicate.com/v1/models/meta/musicgen/predictions"
     payload = {
-        "inputs": music_prompt,
-        "parameters": {
-            "max_new_tokens": int(duration * 50),
-            "guidance_scale": 3.0,
-        },
+        "input": {
+            "prompt": music_prompt,
+            "duration": int(duration),
+            "output_format": "wav",
+        }
     }
 
-    last_err = None
-    for model_id in candidate_models:
-        api_url = f"https://router.huggingface.co/hf-inference/models/{model_id}"
-        for attempt in range(1, 3):
-            try:
-                resp = requests.post(api_url, headers=headers, json=payload, timeout=120)
-                if resp.status_code == 200 and resp.content:
-                    st.toast(f"已透過 {model_id} 完成音樂合成！", icon="🎹")
-                    return resp.content
+    resp = requests.post(url, headers=headers, json=payload, timeout=120)
+    if resp.status_code not in (200, 201):
+        raise RuntimeError(f"Replicate 建立任務失敗（HTTP {resp.status_code}）：{resp.text[:250]}")
 
-                # 若該模型不支援 hf-inference（400/404），直接換下一個候選模型
-                if resp.status_code in (400, 404):
-                    last_err = RuntimeError(f"{model_id} (HTTP {resp.status_code}): {resp.text[:200]}")
-                    break
+    data = resp.json()
+    prediction_id = data.get("id")
+    output = data.get("output")
 
-                # 模型冷啟動（503）或限流（429），等待後重試
-                if resp.status_code in (429, 503):
-                    wait_sec = 4 * attempt
-                    st.warning(f"⏳ {model_id} 準備中（狀態碼 {resp.status_code}），{wait_sec} 秒後重試...")
-                    time.sleep(wait_sec)
-                    last_err = RuntimeError(f"{model_id} (HTTP {resp.status_code}): {resp.text[:200]}")
-                    continue
+    # 若未立即完成，輪詢查詢預測狀態直到 succeeded 或 failed
+    for _ in range(40):
+        if data.get("status") == "succeeded":
+            output = data.get("output")
+            break
+        if data.get("status") in ("failed", "canceled"):
+            raise RuntimeError(f"音樂生成任務失敗：{data.get('error')}")
+        time.sleep(2)
+        poll = requests.get(
+            f"https://api.replicate.com/v1/predictions/{prediction_id}",
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=30,
+        )
+        poll.raise_for_status()
+        data = poll.json()
 
-                last_err = RuntimeError(f"{model_id} 失敗（HTTP {resp.status_code}）：{resp.text[:250]}")
-                break
-            except requests.RequestException as e:
-                last_err = e
-                if attempt < 2:
-                    time.sleep(2 * attempt)
-                    continue
-                break
+    audio_url = output[0] if isinstance(output, list) and output else output
+    if not audio_url or not isinstance(audio_url, str):
+        raise RuntimeError("未取得有效的音訊下載網址。")
 
-    raise RuntimeError(f"所有候選雲端音樂模型皆無法使用，最後錯誤：{last_err}")
+    audio_resp = requests.get(audio_url, timeout=120)
+    audio_resp.raise_for_status()
+    return audio_resp.content
 
 
 # ==========================================
