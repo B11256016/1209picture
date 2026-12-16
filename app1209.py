@@ -199,51 +199,71 @@ def analyze_image(uploaded_file):
 # 4. 雲端 API 音樂生成（含重試機制）
 # ==========================================
 
+import base64
+
+
+def _extract_lyria_audio_bytes(interaction) -> bytes:
+    """從 interactions.create 回傳物件中萃取音訊 bytes。"""
+    audio_obj = getattr(interaction, "output_audio", None)
+    if audio_obj is not None:
+        raw_data = getattr(audio_obj, "data", None)
+        if isinstance(raw_data, bytes):
+            return raw_data
+        if isinstance(raw_data, str) and raw_data:
+            return base64.b64decode(raw_data)
+
+    # 備援解析：檢查 steps 內的音訊區塊
+    steps = getattr(interaction, "steps", None) or []
+    for step in steps:
+        outputs = getattr(step, "outputs", None) or getattr(step, "content", None) or []
+        for item in outputs:
+            if getattr(item, "type", None) == "audio" and getattr(item, "data", None):
+                d = item.data
+                return d if isinstance(d, bytes) else base64.b64decode(d)
+
+    raise ValueError("Lyria 回傳中未包含可解析的音訊資料。")
+
+
 def generate_music_cloud(music_prompt: str, duration: int, variant_idx: int = 0) -> tuple[bytes, str]:
-    if not HF_API_TOKEN:
-        raise ValueError(
-            "尚未設定 HF_API_TOKEN。請在 Streamlit Secrets 設定 Hugging Face Token，"
-            "或改接你偏好的雲端音樂生成 API。"
-        )
+    variant_hint = [
+        "calm and steady arrangement",
+        "slightly varied harmonic texture",
+        "gentle dynamic progression",
+    ][variant_idx % 3]
 
-    model_id = "stabilityai/stable-audio-3-medium"
-    api_url = f"https://router.huggingface.co/hf-inference/models/{model_id}"
-    headers = {
-        "Authorization": f"Bearer {HF_API_TOKEN}",
-        "Content-Type": "application/json",
-    }
-    payload = {
-        "inputs": music_prompt,
-        "parameters": {
-            "seconds_total": int(duration),
-            "seed": 42 + variant_idx,
-        },
-    }
+    lyria_prompt = (
+        f"{music_prompt}. Around {int(duration)} seconds long, {variant_hint}. "
+        "Instrumental only, no vocals, no lyrics."
+    )
 
-    last_err = None
-    for attempt in range(1, 4):
-        try:
-            resp = requests.post(api_url, headers=headers, json=payload, timeout=120)
-            content_type = resp.headers.get("Content-Type", "").lower()
+    model_candidates = ["lyria-3.5", "lyria-3-clip-preview"]
 
-            if resp.status_code == 200 and resp.content and "application/json" not in content_type:
-                return resp.content, model_id
+    try:
+        client = get_gemini_client()
+        if not hasattr(client, "interactions"):
+            raise RuntimeError("目前安裝的 google-genai SDK 不支援 client.interactions。")
 
-            if resp.status_code in (429, 503):
-                wait_sec = 5 * attempt
-                st.warning(f"⏳ {model_id} 雲端服務準備中（狀態碼 {resp.status_code}），{wait_sec} 秒後重試...")
-                time.sleep(wait_sec)
-                last_err = RuntimeError(f"HTTP {resp.status_code}: {resp.text[:200]}")
+        for model_name in model_candidates:
+            try:
+                interaction = client.interactions.create(
+                    model=model_name,
+                    input=lyria_prompt,
+                    response_format={"type": "audio"},
+                )
+                audio_bytes = _extract_lyria_audio_bytes(interaction)
+                if audio_bytes:
+                    return audio_bytes, model_name
+            except Exception as e:
+                st.warning(f"⚠️ `{model_name}` 生成未成功（{e}），嘗試下一個選項...")
                 continue
 
-            raise RuntimeError(f"{model_id} 推論失敗（HTTP {resp.status_code}）：{resp.text[:300]}")
-        except requests.RequestException as e:
-            last_err = e
-            if attempt < 3:
-                time.sleep(3 * attempt)
-                continue
+    except Exception as e:
+        st.warning(f"⚠️ Lyria 初始化或呼叫失敗（{e}），已改用內建備援音訊。")
 
-    raise RuntimeError(f"{model_id} 多次嘗試後仍失敗：{last_err}")
+    return (
+        _synthesize_fallback_wav(music_prompt, duration, variant_idx=variant_idx),
+        "Fallback WAV Synth",
+    )
 
 
 # ==========================================
