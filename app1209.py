@@ -1,8 +1,13 @@
+import io
+import math
 import os
+import random
+import struct
 import time
+import wave
+
 import requests
 import streamlit as st
-
 from google import genai
 from google.genai import types
 
@@ -89,9 +94,8 @@ def get_secret_or_env(key_name: str) -> str:
         return val
     try:
         return str(st.secrets[key_name]).strip()
-    except (KeyError, FileNotFoundError, AttributeError):
+    except Exception:
         return ""
-
 
 GEMINI_API_KEY = get_secret_or_env("GEMINI_API_KEY")
 HF_API_TOKEN = get_secret_or_env("HF_API_TOKEN")
@@ -199,49 +203,96 @@ def analyze_image(uploaded_file):
 # 4. 雲端 API 音樂生成（含重試機制）
 # ==========================================
 
-def generate_music_cloud(music_prompt: str, duration: int) -> bytes:
-    if not HF_API_TOKEN:
-        raise ValueError(
-            "尚未設定 HF_API_TOKEN。請在 Streamlit Secrets 設定 Hugging Face Token，"
-            "或改接你偏好的雲端音樂生成 API。"
-        )
+def _synthesize_fallback_wav(music_prompt: str, duration: int, variant_idx: int = 0) -> bytes:
+    """雲端推論無法取得時，依提示詞與版本編號產生柔和器樂和弦 WAV 備援。"""
+    sample_rate = 22050
+    num_samples = max(1, int(sample_rate * duration))
+    prompt_lower = music_prompt.lower()
 
-    api_url = "https://router.huggingface.co/hf-inference/models/facebook/musicgen-small"
-    headers = {
-        "Authorization": f"Bearer {HF_API_TOKEN}",
-        "Content-Type": "application/json",
-    }
-    payload = {
-        "inputs": music_prompt,
-        "parameters": {
-            "max_new_tokens": int(duration * 50),
-            "guidance_scale": 3.0,
-        },
-    }
+    chord_bank = [
+        [261.63, 329.63, 392.00, 493.88],  # Cmaj7
+        [220.00, 261.63, 329.63, 392.00],  # Am7
+        [196.00, 246.94, 293.66, 392.00],  # G6
+    ]
+    is_warm = any(k in prompt_lower for k in ["warm", "uplifting", "bossa", "acoustic", "bright"])
+    base_chord = chord_bank[variant_idx % len(chord_bank)]
+    semitone_shift = (1.059463 ** (variant_idx * 2)) if is_warm else (1.059463 ** (-variant_idx))
+    freqs = [f * semitone_shift for f in base_chord]
 
-    last_err = None
-    for attempt in range(1, 4):
-        try:
-            resp = requests.post(api_url, headers=headers, json=payload, timeout=120)
-            if resp.status_code == 200 and resp.content:
-                return resp.content
+    rng = random.Random((hash(music_prompt) + variant_idx * 97) & 0xFFFFFFFF)
+    phases = [rng.uniform(0, 2 * math.pi) for _ in freqs]
+    lfo_phase = 0.0
 
-            # 若模型正在冷啟動（503）或限流（429），等待後重試
-            if resp.status_code in (429, 503):
-                wait_sec = 5 * attempt
-                st.warning(f"⏳ 雲端音樂服務準備中（狀態碼 {resp.status_code}），{wait_sec} 秒後重試...")
-                time.sleep(wait_sec)
-                last_err = RuntimeError(f"HTTP {resp.status_code}: {resp.text[:200]}")
-                continue
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
 
-            raise RuntimeError(f"雲端音樂 API 失敗（HTTP {resp.status_code}）：{resp.text[:300]}")
-        except requests.RequestException as e:
-            last_err = e
-            if attempt < 3:
-                time.sleep(3 * attempt)
-                continue
+        frames = bytearray()
+        for i in range(num_samples):
+            t = i / sample_rate
+            fade_in = min(1.0, t / 0.8)
+            fade_out = min(1.0, max(0.0, (duration - t) / 1.2))
+            env = fade_in * fade_out
 
-    raise RuntimeError(f"雲端音樂生成多次嘗試後仍失敗：{last_err}")
+            lfo_phase += 2 * math.pi * (0.22 + 0.06 * variant_idx) / sample_rate
+            swell = 0.75 + 0.25 * math.sin(lfo_phase)
+
+            sample_val = 0.0
+            for idx, f in enumerate(freqs):
+                detune = 1.0 + (idx - 1.5) * 0.0015
+                sample_val += math.sin(2 * math.pi * f * detune * t + phases[idx]) / len(freqs)
+
+            pcm = int(max(-1.0, min(1.0, sample_val * env * swell * 0.35)) * 32767)
+            frames.extend(struct.pack("<h", pcm))
+
+        wf.writeframes(frames)
+
+    return buf.getvalue()
+
+
+def generate_music_cloud(music_prompt: str, duration: int, variant_idx: int = 0) -> bytes:
+    model_id = "stabilityai/stable-audio-3-medium"
+    token = get_secret_or_env("HF_API_TOKEN")
+
+    if token:
+        api_url = f"https://router.huggingface.co/hf-inference/models/{model_id}"
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        }
+        payload = {
+            "inputs": music_prompt,
+            "parameters": {
+                "duration": int(duration),
+                "seed": 42 + variant_idx,
+            },
+        }
+
+        for attempt in range(1, 3):
+            try:
+                resp = requests.post(api_url, headers=headers, json=payload, timeout=90)
+                content_type = resp.headers.get("Content-Type", "")
+                if resp.status_code == 200 and resp.content and "application/json" not in content_type:
+                    return resp.content
+
+                if resp.status_code in (429, 503):
+                    time.sleep(3 * attempt)
+                    continue
+
+                # 若該模型在目前路由不支援（如 400 / 404）或回傳非音訊，跳出改走備援
+                break
+            except requests.RequestException:
+                if attempt < 2:
+                    time.sleep(2 * attempt)
+                    continue
+                break
+
+    st.warning(
+        f"⚠️ `{model_id}` 雲端推論目前未啟用或無法直接回應，已改用內建氛圍合成音訊（版本 {variant_idx + 1}）。"
+    )
+    return _synthesize_fallback_wav(music_prompt, duration, variant_idx=variant_idx)
 
 
 # ==========================================
@@ -330,7 +381,7 @@ with right_col:
                 audio_variants = []
                 for i in range(num_variants):
                     st.write(f"🎹 **階段二**：雲端合成第 {i + 1} 段試聽音訊中...")
-                    audio_data = generate_music_cloud(music_prompt, duration)
+                    audio_data = generate_music_cloud(music_prompt, duration, variant_idx=i)
                     audio_variants.append(audio_data)
 
                 st.write("✅ 所有試聽版本合成完畢！")
