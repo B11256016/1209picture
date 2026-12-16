@@ -199,110 +199,49 @@ def analyze_image(uploaded_file):
 # 4. 雲端 API 音樂生成（含重試機制）
 # ==========================================
 
-import io
-import math
-import random
-import struct
-import wave
-
-
-def _synthesize_fallback_wav(music_prompt: str, duration: int) -> bytes:
-    """當雲端音樂 API 無法連線或找不到資源時，用純 Python 產生柔和器樂和弦 WAV。"""
-    sample_rate = 22050
-    num_samples = max(1, int(sample_rate * duration))
-    prompt_lower = music_prompt.lower()
-
-    # 依氛圍挑選基礎和弦頻率（偏冷色/靜謐用較低柔音，偏暖色/明亮用較開闊音程）
-    if any(k in prompt_lower for k in ["warm", "uplifting", "bossa", "acoustic", "bright"]):
-        freqs = [261.63, 329.63, 392.00, 493.88]  # Cmaj7
-    else:
-        freqs = [220.00, 261.63, 329.63, 392.00]  # Am7
-
-    rng = random.Random(hash(music_prompt) & 0xFFFFFFFF)
-    phases = [rng.uniform(0, 2 * math.pi) for _ in freqs]
-    lfo_phase = 0.0
-
-    buf = io.BytesIO()
-    with wave.open(buf, "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)  # 16-bit PCM
-        wf.setframerate(sample_rate)
-
-        frames = bytearray()
-        for i in range(num_samples):
-            t = i / sample_rate
-            # 頭尾淡入淡出，避免爆音
-            fade_in = min(1.0, t / 0.8)
-            fade_out = min(1.0, max(0.0, (duration - t) / 1.2))
-            env = fade_in * fade_out
-
-            lfo_phase += 2 * math.pi * 0.25 / sample_rate
-            swell = 0.75 + 0.25 * math.sin(lfo_phase)
-
-            sample_val = 0.0
-            for idx, f in enumerate(freqs):
-                detune = 1.0 + (idx - 1.5) * 0.0015
-                sample_val += math.sin(2 * math.pi * f * detune * t + phases[idx]) / len(freqs)
-
-            # 輕微泛音讓音色更柔和
-            sample_val = 0.8 * sample_val + 0.2 * math.sin(2 * math.pi * (freqs[0] * 0.5) * t)
-            pcm = int(max(-1.0, min(1.0, sample_val * env * swell * 0.35)) * 32767)
-            frames.extend(struct.pack("<h", pcm))
-
-        wf.writeframes(frames)
-
-    return buf.getvalue()
-
-
 def generate_music_cloud(music_prompt: str, duration: int) -> bytes:
-    token = get_secret_or_env("REPLICATE_API_TOKEN")
-    if token:
+    if not HF_API_TOKEN:
+        raise ValueError(
+            "尚未設定 HF_API_TOKEN。請在 Streamlit Secrets 設定 Hugging Face Token，"
+            "或改接你偏好的雲端音樂生成 API。"
+        )
+
+    api_url = "https://router.huggingface.co/hf-inference/models/facebook/musicgen-small"
+    headers = {
+        "Authorization": f"Bearer {HF_API_TOKEN}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "inputs": music_prompt,
+        "parameters": {
+            "max_new_tokens": int(duration * 50),
+            "guidance_scale": 3.0,
+        },
+    }
+
+    last_err = None
+    for attempt in range(1, 4):
         try:
-            headers = {
-                "Authorization": f"Bearer {token}",
-                "Content-Type": "application/json",
-                "Prefer": "wait",
-            }
-            url = "https://api.replicate.com/v1/models/meta/musicgen/predictions"
-            payload = {
-                "input": {
-                    "prompt": music_prompt,
-                    "duration": int(duration),
-                    "output_format": "wav",
-                }
-            }
-            resp = requests.post(url, headers=headers, json=payload, timeout=60)
-            if resp.status_code in (200, 201):
-                data = resp.json()
-                prediction_id = data.get("id")
-                output = data.get("output")
+            resp = requests.post(api_url, headers=headers, json=payload, timeout=120)
+            if resp.status_code == 200 and resp.content:
+                return resp.content
 
-                for _ in range(25):
-                    if data.get("status") == "succeeded":
-                        output = data.get("output")
-                        break
-                    if data.get("status") in ("failed", "canceled"):
-                        break
-                    time.sleep(2)
-                    poll = requests.get(
-                        f"https://api.replicate.com/v1/predictions/{prediction_id}",
-                        headers={"Authorization": f"Bearer {token}"},
-                        timeout=20,
-                    )
-                    if poll.status_code != 200:
-                        break
-                    data = poll.json()
+            # 若模型正在冷啟動（503）或限流（429），等待後重試
+            if resp.status_code in (429, 503):
+                wait_sec = 5 * attempt
+                st.warning(f"⏳ 雲端音樂服務準備中（狀態碼 {resp.status_code}），{wait_sec} 秒後重試...")
+                time.sleep(wait_sec)
+                last_err = RuntimeError(f"HTTP {resp.status_code}: {resp.text[:200]}")
+                continue
 
-                audio_url = output[0] if isinstance(output, list) and output else output
-                if isinstance(audio_url, str) and audio_url.startswith("http"):
-                    audio_resp = requests.get(audio_url, timeout=60)
-                    if audio_resp.status_code == 200 and audio_resp.content:
-                        return audio_resp.content
-        except requests.RequestException:
-            pass
+            raise RuntimeError(f"雲端音樂 API 失敗（HTTP {resp.status_code}）：{resp.text[:300]}")
+        except requests.RequestException as e:
+            last_err = e
+            if attempt < 3:
+                time.sleep(3 * attempt)
+                continue
 
-    st.warning("💡 雲端音樂模型端點目前無法取得，已自動切換為內建氛圍和弦合成音訊。")
-    return _synthesize_fallback_wav(music_prompt, duration)
+    raise RuntimeError(f"雲端音樂生成多次嘗試後仍失敗：{last_err}")
 
 
 # ==========================================
