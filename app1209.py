@@ -199,14 +199,15 @@ def analyze_image(uploaded_file):
 # 4. 雲端 API 音樂生成（含重試機制）
 # ==========================================
 
-def generate_music_cloud(music_prompt: str, duration: int) -> bytes:
+def generate_music_cloud(music_prompt: str, duration: int, variant_idx: int = 0) -> tuple[bytes, str]:
     if not HF_API_TOKEN:
         raise ValueError(
             "尚未設定 HF_API_TOKEN。請在 Streamlit Secrets 設定 Hugging Face Token，"
             "或改接你偏好的雲端音樂生成 API。"
         )
 
-    api_url = "https://router.huggingface.co/hf-inference/models/facebook/musicgen-small"
+    model_id = "stabilityai/stable-audio-3-medium"
+    api_url = f"https://router.huggingface.co/hf-inference/models/{model_id}"
     headers = {
         "Authorization": f"Bearer {HF_API_TOKEN}",
         "Content-Type": "application/json",
@@ -214,8 +215,8 @@ def generate_music_cloud(music_prompt: str, duration: int) -> bytes:
     payload = {
         "inputs": music_prompt,
         "parameters": {
-            "max_new_tokens": int(duration * 50),
-            "guidance_scale": 3.0,
+            "seconds_total": int(duration),
+            "seed": 42 + variant_idx,
         },
     }
 
@@ -223,25 +224,26 @@ def generate_music_cloud(music_prompt: str, duration: int) -> bytes:
     for attempt in range(1, 4):
         try:
             resp = requests.post(api_url, headers=headers, json=payload, timeout=120)
-            if resp.status_code == 200 and resp.content:
-                return resp.content
+            content_type = resp.headers.get("Content-Type", "").lower()
 
-            # 若模型正在冷啟動（503）或限流（429），等待後重試
+            if resp.status_code == 200 and resp.content and "application/json" not in content_type:
+                return resp.content, model_id
+
             if resp.status_code in (429, 503):
                 wait_sec = 5 * attempt
-                st.warning(f"⏳ 雲端音樂服務準備中（狀態碼 {resp.status_code}），{wait_sec} 秒後重試...")
+                st.warning(f"⏳ {model_id} 雲端服務準備中（狀態碼 {resp.status_code}），{wait_sec} 秒後重試...")
                 time.sleep(wait_sec)
                 last_err = RuntimeError(f"HTTP {resp.status_code}: {resp.text[:200]}")
                 continue
 
-            raise RuntimeError(f"雲端音樂 API 失敗（HTTP {resp.status_code}）：{resp.text[:300]}")
+            raise RuntimeError(f"{model_id} 推論失敗（HTTP {resp.status_code}）：{resp.text[:300]}")
         except requests.RequestException as e:
             last_err = e
             if attempt < 3:
                 time.sleep(3 * attempt)
                 continue
 
-    raise RuntimeError(f"雲端音樂生成多次嘗試後仍失敗：{last_err}")
+    raise RuntimeError(f"{model_id} 多次嘗試後仍失敗：{last_err}")
 
 
 # ==========================================
@@ -328,11 +330,13 @@ with right_col:
                 st.write(f"✅ 畫作解析完成（使用模型：`{used_model}`）")
 
                 audio_variants = []
+                used_music_model = "stabilityai/stable-audio-3-medium"
                 for i in range(num_variants):
-                    st.write(f"🎹 **階段二**：雲端合成第 {i + 1} 段試聽音訊中...")
-                    audio_data = generate_music_cloud(music_prompt, duration)
+                    st.write(f"🎹 **階段二**：透過 `{used_music_model}` 合成第 {i + 1} 段試聽音訊中...")
+                    audio_data, used_music_model = generate_music_cloud(
+                        music_prompt, duration, variant_idx=i
+                    )
                     audio_variants.append(audio_data)
-
                 st.write("✅ 所有試聽版本合成完畢！")
                 status.update(label="🎉 專屬背景音樂生成完成！", state="complete", expanded=False)
 
